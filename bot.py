@@ -4,6 +4,7 @@ import io
 import os
 import re
 import time
+from collections import defaultdict
 from typing import Any
 
 import docx
@@ -47,6 +48,10 @@ THINKING_BUDGET_RAW = os.getenv("GEMINI_THINKING_BUDGET", "").strip()
 DEFAULT_THINKING_BUDGET: int | None = (
     int(THINKING_BUDGET_RAW) if THINKING_BUDGET_RAW.isdigit() else None
 )
+
+MEDIA_GROUP_BUFFERS: dict[str, list[tuple[types.Message, bytes]]] = defaultdict(list)
+MEDIA_GROUP_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+USER_STATE_LOCKS: dict[tuple[int, int], asyncio.Lock] = defaultdict(asyncio.Lock)
 
 WELCOME_TEXT = (
     "🎍🪬 привет. мой создатель уебище, приходится когда ему плохо работать за него. "
@@ -218,6 +223,22 @@ def extract_text_from_file(file_bytes: bytes, file_name: str) -> str:
                     parts.append(row_text)
         return "\n".join(parts)
     return ""
+
+
+async def append_items_to_state(
+    state: FSMContext,
+    chat_id: int,
+    user_id: int,
+    new_items: list[dict[str, Any]],
+) -> int:
+    lock = USER_STATE_LOCKS[(chat_id, user_id)]
+    async with lock:
+        data = await state.get_data()
+        items: list[dict[str, Any]] = list(data.get("items", []))
+        items.extend(new_items)
+        await state.set_state(NoteFlow.collecting)
+        await state.update_data(items=items)
+        return len(items)
 
 
 def compute_detail_budget(original_text: str, current_summary: str) -> tuple[int, int]:
@@ -486,19 +507,50 @@ async def build_merged_summary(
         await typing_task
 
 
+async def _flush_media_group(
+    media_group_id: str,
+    chat_id: int,
+    user_id: int,
+    state: FSMContext,
+):
+    await asyncio.sleep(1.2)
+    lock = MEDIA_GROUP_LOCKS[media_group_id]
+    async with lock:
+        entries = MEDIA_GROUP_BUFFERS.pop(media_group_id, [])
+        MEDIA_GROUP_LOCKS.pop(media_group_id, None)
+
+    if not entries:
+        return
+
+    entries.sort(key=lambda pair: pair[0].message_id)
+    last_msg = entries[-1][0]
+    new_items = [{"kind": "photo", "bytes": raw_bytes} for _, raw_bytes in entries]
+
+    total_count = await append_items_to_state(state, chat_id, user_id, new_items)
+    await last_msg.answer(
+        f"Добавил альбом из {len(new_items)} фото (всего в очереди: {total_count}). Кидай ещё или жми «Делай».",
+        parse_mode=None,
+        reply_markup=collecting_keyboard(total_count),
+    )
+
+
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message, state: FSMContext):
-    await state.clear()
-    await state.set_state(NoteFlow.collecting)
-    await state.update_data(items=[])
+    user_id = message.from_user.id if message.from_user else message.chat.id
+    async with USER_STATE_LOCKS[(message.chat.id, user_id)]:
+        await state.clear()
+        await state.set_state(NoteFlow.collecting)
+        await state.update_data(items=[])
     await message.answer(WELCOME_TEXT, parse_mode=None, reply_markup=collecting_keyboard(0))
 
 
 @dp.message(F.text.casefold() == "сброс")
 async def cmd_reset(message: types.Message, state: FSMContext):
-    await state.clear()
-    await state.set_state(NoteFlow.collecting)
-    await state.update_data(items=[])
+    user_id = message.from_user.id if message.from_user else message.chat.id
+    async with USER_STATE_LOCKS[(message.chat.id, user_id)]:
+        await state.clear()
+        await state.set_state(NoteFlow.collecting)
+        await state.update_data(items=[])
     await message.answer(
         "Ок, всё сбросил. Кидай новые фото или файлы, потом жми «Делай».",
         parse_mode=None,
@@ -508,9 +560,11 @@ async def cmd_reset(message: types.Message, state: FSMContext):
 
 @dp.message(F.text.casefold() == "сделано")
 async def cmd_done(message: types.Message, state: FSMContext):
-    await state.clear()
-    await state.set_state(NoteFlow.collecting)
-    await state.update_data(items=[])
+    user_id = message.from_user.id if message.from_user else message.chat.id
+    async with USER_STATE_LOCKS[(message.chat.id, user_id)]:
+        await state.clear()
+        await state.set_state(NoteFlow.collecting)
+        await state.update_data(items=[])
     await message.answer(
         "Принято, конспект закрыт. Готов к новому сокращению — кидай фото или файлы.",
         parse_mode=None,
@@ -520,25 +574,32 @@ async def cmd_done(message: types.Message, state: FSMContext):
 
 @dp.message(F.photo)
 async def handle_photo(message: types.Message, state: FSMContext):
-    current_state = await state.get_state()
-    if current_state not in (NoteFlow.collecting.state, NoteFlow.editing.state):
-        await state.set_state(NoteFlow.collecting)
-
-    data = await state.get_data()
-    items: list[dict[str, Any]] = list(data.get("items", []))
-
     photo = message.photo[-1]
     buf = io.BytesIO()
     await bot.download(photo, destination=buf)
+    raw_bytes = buf.getvalue()
 
-    items.append({"kind": "photo", "bytes": buf.getvalue()})
-    await state.set_state(NoteFlow.collecting)
-    await state.update_data(items=items)
+    user_id = message.from_user.id if message.from_user else message.chat.id
+    if message.media_group_id:
+        mg_id = message.media_group_id
+        lock = MEDIA_GROUP_LOCKS[mg_id]
+        async with lock:
+            is_first = mg_id not in MEDIA_GROUP_BUFFERS
+            MEDIA_GROUP_BUFFERS[mg_id].append((message, raw_bytes))
+        if is_first:
+            asyncio.create_task(_flush_media_group(mg_id, message.chat.id, user_id, state))
+        return
 
+    total_count = await append_items_to_state(
+        state,
+        message.chat.id,
+        user_id,
+        [{"kind": "photo", "bytes": raw_bytes}],
+    )
     await message.answer(
-        f"Добавил фото #{len(items)}. Кидай ещё или жми «Делай».",
+        f"Добавил фото #{total_count}. Кидай ещё или жми «Делай».",
         parse_mode=None,
-        reply_markup=collecting_keyboard(len(items)),
+        reply_markup=collecting_keyboard(total_count),
     )
 
 
@@ -548,19 +609,22 @@ async def handle_document(message: types.Message, state: FSMContext):
     if not doc or not doc.file_name:
         return
 
+    user_id = message.from_user.id if message.from_user else message.chat.id
     lower_name = doc.file_name.lower()
+
     if lower_name.endswith((".png", ".jpg", ".jpeg", ".webp")):
         buf = io.BytesIO()
         await bot.download(doc, destination=buf)
-        data = await state.get_data()
-        items = list(data.get("items", []))
-        items.append({"kind": "photo", "bytes": buf.getvalue()})
-        await state.set_state(NoteFlow.collecting)
-        await state.update_data(items=items)
+        total_count = await append_items_to_state(
+            state,
+            message.chat.id,
+            user_id,
+            [{"kind": "photo", "bytes": buf.getvalue()}],
+        )
         await message.answer(
-            f"Добавил изображение #{len(items)} ({doc.file_name}). Жми «Делай» когда хватит.",
+            f"Добавил изображение #{total_count} ({doc.file_name}). Жми «Делай» когда хватит.",
             parse_mode=None,
-            reply_markup=collecting_keyboard(len(items)),
+            reply_markup=collecting_keyboard(total_count),
         )
         return
 
@@ -578,16 +642,16 @@ async def handle_document(message: types.Message, state: FSMContext):
         )
         return
 
-    data = await state.get_data()
-    items = list(data.get("items", []))
-    items.append({"kind": "doc", "name": doc.file_name, "text": extracted})
-    await state.set_state(NoteFlow.collecting)
-    await state.update_data(items=items)
-
+    total_count = await append_items_to_state(
+        state,
+        message.chat.id,
+        user_id,
+        [{"kind": "doc", "name": doc.file_name, "text": extracted}],
+    )
     await message.answer(
-        f"Добавил файл «{doc.file_name}» (в очереди материалов: {len(items)}). Жми «Делай».",
+        f"Добавил файл «{doc.file_name}» (в очереди материалов: {total_count}). Жми «Делай».",
         parse_mode=None,
-        reply_markup=collecting_keyboard(len(items)),
+        reply_markup=collecting_keyboard(total_count),
     )
 
 
@@ -595,10 +659,13 @@ async def handle_document(message: types.Message, state: FSMContext):
 async def handle_text(message: types.Message, state: FSMContext):
     raw = (message.text or "").strip()
     lower = raw.lower()
-    current_state = await state.get_state()
+    user_id = message.from_user.id if message.from_user else message.chat.id
+
+    async with USER_STATE_LOCKS[(message.chat.id, user_id)]:
+        current_state = await state.get_state()
+        data = await state.get_data()
 
     if lower == "делай" or lower.startswith("делай "):
-        data = await state.get_data()
         items: list[dict[str, Any]] = list(data.get("items", []))
         if not items:
             await message.answer(
@@ -611,7 +678,8 @@ async def handle_text(message: types.Message, state: FSMContext):
         return
 
     if current_state != NoteFlow.editing.state:
-        await state.set_state(NoteFlow.collecting)
+        async with USER_STATE_LOCKS[(message.chat.id, user_id)]:
+            await state.set_state(NoteFlow.collecting)
         await message.answer(
             "Сначала скинь фото/файлы конспекта, а потом нажми «Делай».",
             parse_mode=None,
@@ -619,7 +687,6 @@ async def handle_text(message: types.Message, state: FSMContext):
         )
         return
 
-    data = await state.get_data()
     original_text = data.get("original_text", "")
     last_summary = data.get("last_summary", "")
     edits: list[str] = list(data.get("edits", []))
@@ -697,7 +764,8 @@ async def handle_text(message: types.Message, state: FSMContext):
 
         await tracker.update("Обновляю .docx", 94, f"Собираю версию v{version}", force=True)
         edits.append(raw)
-        await state.update_data(last_summary=new_summary, edits=edits, version=version)
+        async with USER_STATE_LOCKS[(message.chat.id, user_id)]:
+            await state.update_data(last_summary=new_summary, edits=edits, version=version)
 
         await tracker.finish()
         await send_docx_result(message, new_summary, version=version, is_final=False)
