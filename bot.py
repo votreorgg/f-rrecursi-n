@@ -42,6 +42,12 @@ SMART_MODEL = os.getenv("GEMINI_SMART_MODEL", "gemini-3.5-flash-lite")
 OCR_MODEL = os.getenv("GEMINI_OCR_MODEL", "gemini-3.5-flash-lite")
 FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
 
+MAX_OUTPUT_TOKENS = int(os.getenv("GEMINI_MAX_OUTPUT_TOKENS", "65536"))
+THINKING_BUDGET_RAW = os.getenv("GEMINI_THINKING_BUDGET", "").strip()
+DEFAULT_THINKING_BUDGET: int | None = (
+    int(THINKING_BUDGET_RAW) if THINKING_BUDGET_RAW.isdigit() else None
+)
+
 WELCOME_TEXT = (
     "🎍🪬 привет. мой создатель уебище, приходится когда ему плохо работать за него. "
     "кидай лекцию, ченить придумаем"
@@ -226,7 +232,10 @@ def compute_detail_budget(original_text: str, current_summary: str) -> tuple[int
     else:
         target = int(orig_len * 0.92)
         if curr_len > 0 and target <= curr_len:
-            target = min(hard_cap, max(curr_len + int((hard_cap - curr_len) * 0.65), int(orig_len * 0.96)))
+            target = min(
+                hard_cap,
+                max(curr_len + int((hard_cap - curr_len) * 0.65), int(orig_len * 0.96)),
+            )
     return target, hard_cap
 
 
@@ -245,8 +254,8 @@ async def gemini_generate(
     model: str,
     contents: Any,
     temperature: float = 0.2,
-    thinking_budget: int | None = None,
-    max_output_tokens: int | None = None,
+    thinking_budget: int | None = DEFAULT_THINKING_BUDGET,
+    max_output_tokens: int | None = MAX_OUTPUT_TOKENS,
 ) -> str:
     models_to_try = [model]
     if FALLBACK_MODEL and FALLBACK_MODEL not in models_to_try:
@@ -296,31 +305,42 @@ async def gemini_generate(
     raise RuntimeError(f"Gemini не ответил после ретраев: {last_err}")
 
 
-async def enforce_length_cap(text: str, max_chars: int, min_detail_target: int | None = None) -> str:
-    if max_chars <= 0 or len(text) <= max_chars:
-        return text.strip()
+async def enforce_length_cap(
+    text: str,
+    max_chars: int,
+    min_detail_target: int | None = None,
+    floor_chars: int = 0,
+) -> str:
+    clean_text = text.strip()
+    if max_chars <= 0 or len(clean_text) <= max_chars:
+        return clean_text
 
     compress_prompt = (
         f"Сожми следующий конспект так, чтобы его длина была строго НЕ БОЛЬШЕ {max_chars} символов "
         "(включая пробелы и переносы строк), но сохрани максимум деталей, терминов, дат и связей. "
-        "Не добавляй вступлений от себя.\n\n"
-        f"ТЕКСТ:\n{text}"
+        "Не добавляй вступлений от себя и не обрывай текст на полуслове.\n\n"
+        f"ТЕКСТ:\n{clean_text}"
     )
-    approx_tokens = max(256, min(8192, int(max_chars / 2.2) + 256))
     try:
         compressed = await gemini_generate(
             SMART_MODEL,
             compress_prompt,
             temperature=0.15,
-            max_output_tokens=approx_tokens,
+            thinking_budget=None,
+            max_output_tokens=MAX_OUTPUT_TOKENS,
         )
+        compressed = compressed.strip()
         if compressed and len(compressed) <= max_chars:
-            if min_detail_target is None or len(compressed) >= min(max_chars, int(min_detail_target * 0.65)):
-                return compressed.strip()
+            if floor_chars > 0 and len(compressed) < floor_chars:
+                return hard_trim_to_cap(clean_text, max_chars)
+            if min_detail_target is None or len(compressed) >= min(
+                max_chars, int(min_detail_target * 0.55)
+            ):
+                return compressed
     except Exception:
         pass
 
-    return hard_trim_to_cap(text, max_chars)
+    return hard_trim_to_cap(clean_text, max_chars)
 
 
 async def send_docx_result(
@@ -386,7 +406,13 @@ async def build_merged_summary(
                     "Перепиши весь текст максимально точно, включая почерк, стрелки, сокращения, "
                     "таблицы и формулы. Нечитаемые куски пометь как [?]."
                 )
-                text = await gemini_generate(OCR_MODEL, [image, ocr_prompt], temperature=0.1)
+                text = await gemini_generate(
+                    OCR_MODEL,
+                    [image, ocr_prompt],
+                    temperature=0.1,
+                    thinking_budget=None,
+                    max_output_tokens=MAX_OUTPUT_TOKENS,
+                )
                 ocr_sections.append(f"--- ФРАГМЕНТ {idx} (ФОТО) ---\n{text}")
             else:
                 await tracker.update(
@@ -401,6 +427,8 @@ async def build_merged_summary(
                         OCR_MODEL,
                         "Сожми без потери фактов, терминов, дат и формул:\n\n" + raw[:120000],
                         temperature=0.15,
+                        thinking_budget=None,
+                        max_output_tokens=MAX_OUTPUT_TOKENS,
                     )
                 ocr_sections.append(
                     f"--- ФРАГМЕНТ {idx} (ФАЙЛ: {item.get('name', 'file')}) ---\n{raw}"
@@ -429,7 +457,8 @@ async def build_merged_summary(
             SMART_MODEL,
             synthesis_prompt,
             temperature=0.2,
-            thinking_budget=2048,
+            thinking_budget=DEFAULT_THINKING_BUDGET,
+            max_output_tokens=MAX_OUTPUT_TOKENS,
         )
 
         await tracker.update("Упаковываю в .docx", 95, "Формирую файл v1", force=True)
@@ -642,18 +671,13 @@ async def handle_text(message: types.Message, state: FSMContext):
             f"ПРЕДЫДУЩИЕ ПРАВКИ:\n{history_str}\n\n"
             f"НОВАЯ ЗАДАЧА: {rule}"
         )
-        max_tokens = (
-            max(512, min(8192, int(hard_cap / 2.2) + 256))
-            if (is_more_detailed or lower == "чуть больше") and hard_cap > 0
-            else None
-        )
 
         new_summary = await gemini_generate(
             SMART_MODEL,
             prompt,
             temperature=0.2,
-            thinking_budget=2048,
-            max_output_tokens=max_tokens,
+            thinking_budget=DEFAULT_THINKING_BUDGET,
+            max_output_tokens=MAX_OUTPUT_TOKENS,
         )
 
         if len(original_text.strip()) > 0:
@@ -663,10 +687,12 @@ async def handle_text(message: types.Message, state: FSMContext):
                 f"Потолок: {hard_cap} симв.",
                 force=True,
             )
+            floor_chars = len(last_summary) if is_more_detailed else 0
             new_summary = await enforce_length_cap(
                 new_summary,
                 max_chars=hard_cap,
                 min_detail_target=target_chars if is_more_detailed else None,
+                floor_chars=floor_chars,
             )
 
         await tracker.update("Обновляю .docx", 94, f"Собираю версию v{version}", force=True)
