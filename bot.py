@@ -214,11 +214,39 @@ def extract_text_from_file(file_bytes: bytes, file_name: str) -> str:
     return ""
 
 
+def compute_detail_budget(original_text: str, current_summary: str) -> tuple[int, int]:
+    orig_len = len(original_text.strip())
+    curr_len = len(current_summary.strip())
+    if orig_len <= 0:
+        return max(curr_len + 300, 800), max(curr_len + 600, 1500)
+
+    hard_cap = orig_len
+    if orig_len < 600:
+        target = hard_cap
+    else:
+        target = int(orig_len * 0.92)
+        if curr_len > 0 and target <= curr_len:
+            target = min(hard_cap, max(curr_len + int((hard_cap - curr_len) * 0.65), int(orig_len * 0.96)))
+    return target, hard_cap
+
+
+def hard_trim_to_cap(text: str, max_chars: int) -> str:
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text.strip()
+    cut = text[:max_chars]
+    for sep in ("\n\n", "\n", ". ", "! ", "? "):
+        idx = cut.rfind(sep)
+        if idx >= int(max_chars * 0.7):
+            return cut[: idx + (len(sep) if sep.strip() else 0)].strip()
+    return cut.strip()
+
+
 async def gemini_generate(
     model: str,
     contents: Any,
     temperature: float = 0.2,
     thinking_budget: int | None = None,
+    max_output_tokens: int | None = None,
 ) -> str:
     models_to_try = [model]
     if FALLBACK_MODEL and FALLBACK_MODEL not in models_to_try:
@@ -235,6 +263,8 @@ async def gemini_generate(
                 cfg_kwargs["thinking_config"] = genai_types.ThinkingConfig(
                     thinking_budget=thinking_budget
                 )
+            if max_output_tokens is not None:
+                cfg_kwargs["max_output_tokens"] = max_output_tokens
             config = genai_types.GenerateContentConfig(**cfg_kwargs)
 
             def _call() -> str:
@@ -264,6 +294,33 @@ async def gemini_generate(
                 await asyncio.sleep(1.0 * (attempt + 1))
 
     raise RuntimeError(f"Gemini не ответил после ретраев: {last_err}")
+
+
+async def enforce_length_cap(text: str, max_chars: int, min_detail_target: int | None = None) -> str:
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text.strip()
+
+    compress_prompt = (
+        f"Сожми следующий конспект так, чтобы его длина была строго НЕ БОЛЬШЕ {max_chars} символов "
+        "(включая пробелы и переносы строк), но сохрани максимум деталей, терминов, дат и связей. "
+        "Не добавляй вступлений от себя.\n\n"
+        f"ТЕКСТ:\n{text}"
+    )
+    approx_tokens = max(256, min(8192, int(max_chars / 2.2) + 256))
+    try:
+        compressed = await gemini_generate(
+            SMART_MODEL,
+            compress_prompt,
+            temperature=0.15,
+            max_output_tokens=approx_tokens,
+        )
+        if compressed and len(compressed) <= max_chars:
+            if min_detail_target is None or len(compressed) >= min(max_chars, int(min_detail_target * 0.65)):
+                return compressed.strip()
+    except Exception:
+        pass
+
+    return hard_trim_to_cap(text, max_chars)
 
 
 async def send_docx_result(
@@ -539,16 +596,31 @@ async def handle_text(message: types.Message, state: FSMContext):
     edits: list[str] = list(data.get("edits", []))
     version = int(data.get("version", 1)) + 1
 
+    target_chars, hard_cap = compute_detail_budget(original_text, last_summary)
+    is_more_detailed = lower == "подробнее"
+
     if lower == "чуть больше":
-        rule = "Увеличь объём примерно на 25–35%, дотянув важные детали, примеры и пояснения из исходника."
+        rule = (
+            "Увеличь объём примерно на 25–35%, дотянув важные детали, примеры и пояснения из исходника. "
+            f"Строго не превышай {hard_cap} символов исходника."
+        )
     elif lower == "чуть меньше":
         rule = "Сократи объём примерно на 25–35%, убрав второстепенные формулировки без потери фактов."
-    elif lower == "подробнее":
-        rule = "Сделай максимально подробный и развёрнутый конспект с логикой, определениями и нюансами из исходника."
+    elif is_more_detailed:
+        rule = (
+            "Сделай ЗНАЧИТЕЛЬНО более подробный и глубокий конспект по сравнению с текущей версией: "
+            "восстанови пропущенные аргументы, причинно-следственные связи, нюансы, определения, "
+            "контекст и формулировки из исходника, разбей на чёткие разделы и подпункты. "
+            f"Целевой объём — около {target_chars} символов, но ЖЁСТКО НЕ ПРЕВЫШАЙ {hard_cap} символов "
+            "(объём итогового текста не может быть больше объёма исходника)."
+        )
     elif lower == "меньше":
         rule = "Оставь жёсткий скелет: ключевые тезисы, формулы и определения списком."
     else:
-        rule = f"Примени пользовательскую правку: {raw}"
+        rule = (
+            f"Примени пользовательскую правку: {raw}. "
+            f"Не превышай объём исходника ({hard_cap} символов)."
+        )
 
     tracker = ProgressTracker(message)
     await tracker.start("Применяю правку", 20, raw)
@@ -560,24 +632,44 @@ async def handle_text(message: types.Message, state: FSMContext):
         await tracker.update(
             "Пересчитываю структуру",
             55,
-            "Сверяю с исходником и историей правок",
+            "Сверяю с исходником и лимитом объёма",
             force=True,
         )
         history_str = "\n".join(f"- {e}" for e in edits[-8:]) or "нет"
         prompt = (
-            f"ИСХОДНИК:\n{original_text}\n\n"
-            f"ТЕКУЩАЯ ВЕРСИЯ (v{version - 1}):\n{last_summary}\n\n"
+            f"ИСХОДНИК (длина {len(original_text)} симв.):\n{original_text}\n\n"
+            f"ТЕКУЩАЯ ВЕРСИЯ (v{version - 1}, длина {len(last_summary)} симв.):\n{last_summary}\n\n"
             f"ПРЕДЫДУЩИЕ ПРАВКИ:\n{history_str}\n\n"
             f"НОВАЯ ЗАДАЧА: {rule}"
         )
+        max_tokens = (
+            max(512, min(8192, int(hard_cap / 2.2) + 256))
+            if (is_more_detailed or lower == "чуть больше") and hard_cap > 0
+            else None
+        )
+
         new_summary = await gemini_generate(
             SMART_MODEL,
             prompt,
             temperature=0.2,
             thinking_budget=2048,
+            max_output_tokens=max_tokens,
         )
 
-        await tracker.update("Обновляю .docx", 90, f"Собираю версию v{version}", force=True)
+        if len(original_text.strip()) > 0:
+            await tracker.update(
+                "Проверяю лимит объёма",
+                82,
+                f"Потолок: {hard_cap} симв.",
+                force=True,
+            )
+            new_summary = await enforce_length_cap(
+                new_summary,
+                max_chars=hard_cap,
+                min_detail_target=target_chars if is_more_detailed else None,
+            )
+
+        await tracker.update("Обновляю .docx", 94, f"Собираю версию v{version}", force=True)
         edits.append(raw)
         await state.update_data(last_summary=new_summary, edits=edits, version=version)
 
