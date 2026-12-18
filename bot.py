@@ -1,4 +1,5 @@
 import asyncio
+import html
 import io
 import os
 import re
@@ -7,7 +8,8 @@ from typing import Any
 
 import docx
 from aiogram import Bot, Dispatcher, F, types
-from aiogram.enums import ChatAction
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
@@ -17,6 +19,7 @@ from aiogram.types import BufferedInputFile, KeyboardButton, ReplyKeyboardMarkup
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types as genai_types
+from google.genai.errors import APIError, ServerError
 from PIL import Image
 from pypdf import PdfReader
 
@@ -28,12 +31,16 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if not BOT_TOKEN or not GEMINI_API_KEY:
     raise RuntimeError("Не заданы BOT_TOKEN или GEMINI_API_KEY")
 
-bot = Bot(token=BOT_TOKEN)
+bot = Bot(
+    token=BOT_TOKEN,
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+)
 dp = Dispatcher(storage=MemoryStorage())
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 SMART_MODEL = os.getenv("GEMINI_SMART_MODEL", "gemini-3.5-flash-lite")
 OCR_MODEL = os.getenv("GEMINI_OCR_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
 
 WELCOME_TEXT = (
     "🎍🪬 привет. мой создатель уебище, приходится когда ему плохо работать за него. "
@@ -77,11 +84,34 @@ def editing_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
-def strip_md(line: str) -> str:
+def clean_markdown_line(line: str) -> str:
     line = re.sub(r"\*\*(.*?)\*\*", r"\1", line)
     line = re.sub(r"__(.*?)__", r"\1", line)
     line = re.sub(r"`(.*?)`", r"\1", line)
+    line = re.sub(r"^\s*#{1,6}\s*", "", line)
     return line.strip()
+
+
+def format_plain_preview(text: str, limit: int = 3600) -> str:
+    lines: list[str] = []
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s:
+            lines.append("")
+            continue
+        if re.match(r"^#{1,6}\s+", s):
+            heading = clean_markdown_line(s)
+            lines.append(f"\n— {heading} —")
+        elif re.match(r"^[-*•]\s+", s):
+            body = clean_markdown_line(re.sub(r"^[-*•]\s+", "", s))
+            lines.append(f"• {body}")
+        else:
+            lines.append(clean_markdown_line(s))
+
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[:limit].rstrip() + "\n\n…полный текст в прикреплённом .docx"
 
 
 def create_docx_bytes(text: str, title: str = "Конспект") -> bytes:
@@ -92,18 +122,18 @@ def create_docx_bytes(text: str, title: str = "Конспект") -> bytes:
         if not line:
             continue
         if line.startswith("#### "):
-            doc.add_heading(strip_md(line[5:]), level=3)
+            doc.add_heading(clean_markdown_line(line[5:]), level=3)
         elif line.startswith("### "):
-            doc.add_heading(strip_md(line[4:]), level=3)
+            doc.add_heading(clean_markdown_line(line[4:]), level=3)
         elif line.startswith("## "):
-            doc.add_heading(strip_md(line[3:]), level=2)
+            doc.add_heading(clean_markdown_line(line[3:]), level=2)
         elif line.startswith("# "):
-            doc.add_heading(strip_md(line[2:]), level=1)
+            doc.add_heading(clean_markdown_line(line[2:]), level=1)
         elif line.startswith(("- ", "* ", "• ")):
             p = doc.add_paragraph(style="List Bullet")
-            p.add_run(strip_md(line[2:]))
+            p.add_run(clean_markdown_line(line[2:]))
         else:
-            doc.add_paragraph(strip_md(line))
+            doc.add_paragraph(clean_markdown_line(line))
     bio = io.BytesIO()
     doc.save(bio)
     bio.seek(0)
@@ -125,7 +155,7 @@ class ProgressTracker:
 
     async def start(self, stage: str, percent: int, detail: str = ""):
         text = self._format(stage, percent, detail)
-        self.status_msg = await self.message.answer(text)
+        self.status_msg = await self.message.answer(text, parse_mode=ParseMode.HTML)
         self.last_text = text
         self.last_edit_ts = time.monotonic()
 
@@ -140,7 +170,7 @@ class ProgressTracker:
         if text == self.last_text:
             return
         try:
-            await self.status_msg.edit_text(text)
+            await self.status_msg.edit_text(text, parse_mode=ParseMode.HTML)
             self.last_text = text
             self.last_edit_ts = time.monotonic()
         except TelegramRetryAfter as e:
@@ -148,7 +178,7 @@ class ProgressTracker:
         except Exception:
             pass
 
-    async def finish(self, summary: str = "Готово"):
+    async def finish(self):
         if self.status_msg:
             try:
                 await self.status_msg.delete()
@@ -159,8 +189,10 @@ class ProgressTracker:
     @staticmethod
     def _format(stage: str, percent: int, detail: str) -> str:
         bar = make_bar(percent)
-        extra = f"\n{detail}" if detail else ""
-        return f"⚙️ <b>{stage}</b>\n<code>[{bar}]</code> <b>{percent}%</b>{extra}"
+        safe_stage = html.escape(stage)
+        safe_detail = html.escape(detail)
+        extra = f"\n{safe_detail}" if safe_detail else ""
+        return f"⚙️ <b>{safe_stage}</b>\n<code>[{bar}]</code> <b>{percent}%</b>{extra}"
 
 
 def extract_text_from_file(file_bytes: bytes, file_name: str) -> str:
@@ -188,38 +220,69 @@ async def gemini_generate(
     temperature: float = 0.2,
     thinking_budget: int | None = None,
 ) -> str:
-    cfg_kwargs: dict[str, Any] = {
-        "system_instruction": SYSTEM_INSTRUCTION,
-        "temperature": temperature,
-    }
-    if thinking_budget is not None:
-        cfg_kwargs["thinking_config"] = genai_types.ThinkingConfig(
-            thinking_budget=thinking_budget
-        )
-    config = genai_types.GenerateContentConfig(**cfg_kwargs)
+    models_to_try = [model]
+    if FALLBACK_MODEL and FALLBACK_MODEL not in models_to_try:
+        models_to_try.append(FALLBACK_MODEL)
 
-    def _call() -> str:
-        resp = client.models.generate_content(
-            model=model,
-            contents=contents,
-            config=config,
-        )
-        return (resp.text or "").strip()
+    last_err: Exception | None = None
+    for current_model in models_to_try:
+        for attempt in range(4):
+            cfg_kwargs: dict[str, Any] = {
+                "system_instruction": SYSTEM_INSTRUCTION,
+                "temperature": temperature,
+            }
+            if thinking_budget is not None:
+                cfg_kwargs["thinking_config"] = genai_types.ThinkingConfig(
+                    thinking_budget=thinking_budget
+                )
+            config = genai_types.GenerateContentConfig(**cfg_kwargs)
 
-    return await asyncio.to_thread(_call)
+            def _call() -> str:
+                resp = client.models.generate_content(
+                    model=current_model,
+                    contents=contents,
+                    config=config,
+                )
+                return (resp.text or "").strip()
+
+            try:
+                return await asyncio.to_thread(_call)
+            except (ServerError, APIError) as e:
+                last_err = e
+                msg = str(e)
+                if (
+                    "503" in msg
+                    or "UNAVAILABLE" in msg
+                    or "429" in msg
+                    or "RESOURCE_EXHAUSTED" in msg
+                ):
+                    await asyncio.sleep(1.5 * (2**attempt))
+                    continue
+                raise
+            except Exception as e:
+                last_err = e
+                await asyncio.sleep(1.0 * (attempt + 1))
+
+    raise RuntimeError(f"Gemini не ответил после ретраев: {last_err}")
 
 
-async def send_docx_result(message: types.Message, text: str, version: int, is_final: bool = False):
+async def send_docx_result(
+    message: types.Message,
+    text: str,
+    version: int,
+    is_final: bool = False,
+):
     doc_bytes = create_docx_bytes(text, title=f"Конспект (v{version})")
     file = BufferedInputFile(doc_bytes, filename=f"konspekt_v{version}.docx")
 
-    preview = text if len(text) <= 3800 else text[:3800] + "\n\n…полный текст в прикреплённом .docx"
+    preview = format_plain_preview(text)
     kb = collecting_keyboard(0) if is_final else editing_keyboard()
 
-    await message.answer(preview, reply_markup=kb)
+    await message.answer(preview, parse_mode=None, reply_markup=kb)
     await message.answer_document(
         file,
-        caption=f"📄 konspekt_v{version}.docx",
+        caption=f"konspekt_v{version}.docx",
+        parse_mode=None,
         reply_markup=kb,
     )
 
@@ -236,7 +299,11 @@ async def _heartbeat_typing(chat_id: int, stop_event: asyncio.Event):
             continue
 
 
-async def build_merged_summary(message: types.Message, state: FSMContext, items: list[dict[str, Any]]):
+async def build_merged_summary(
+    message: types.Message,
+    state: FSMContext,
+    items: list[dict[str, Any]],
+):
     tracker = ProgressTracker(message)
     await tracker.start("Старт сборки", 5, f"Материалов в очереди: {len(items)}")
 
@@ -321,6 +388,13 @@ async def build_merged_summary(message: types.Message, state: FSMContext, items:
 
         await tracker.finish()
         await send_docx_result(message, summary, version=1, is_final=False)
+    except Exception as e:
+        await tracker.finish()
+        await message.answer(
+            f"Не удалось собрать конспект (возможно, сервер Gemini перегружен). Попробуй ещё раз.\nДетали: {e}",
+            parse_mode=None,
+            reply_markup=collecting_keyboard(len(items)),
+        )
     finally:
         stop_typing.set()
         await typing_task
@@ -331,7 +405,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
     await state.clear()
     await state.set_state(NoteFlow.collecting)
     await state.update_data(items=[])
-    await message.answer(WELCOME_TEXT, reply_markup=collecting_keyboard(0))
+    await message.answer(WELCOME_TEXT, parse_mode=None, reply_markup=collecting_keyboard(0))
 
 
 @dp.message(F.text.casefold() == "сброс")
@@ -341,6 +415,7 @@ async def cmd_reset(message: types.Message, state: FSMContext):
     await state.update_data(items=[])
     await message.answer(
         "Ок, всё сбросил. Кидай новые фото или файлы, потом жми «Делай».",
+        parse_mode=None,
         reply_markup=collecting_keyboard(0),
     )
 
@@ -352,6 +427,7 @@ async def cmd_done(message: types.Message, state: FSMContext):
     await state.update_data(items=[])
     await message.answer(
         "Принято, конспект закрыт. Готов к новому сокращению — кидай фото или файлы.",
+        parse_mode=None,
         reply_markup=collecting_keyboard(0),
     )
 
@@ -375,6 +451,7 @@ async def handle_photo(message: types.Message, state: FSMContext):
 
     await message.answer(
         f"Добавил фото #{len(items)}. Кидай ещё или жми «Делай».",
+        parse_mode=None,
         reply_markup=collecting_keyboard(len(items)),
     )
 
@@ -396,12 +473,13 @@ async def handle_document(message: types.Message, state: FSMContext):
         await state.update_data(items=items)
         await message.answer(
             f"Добавил изображение #{len(items)} ({doc.file_name}). Жми «Делай» когда хватит.",
+            parse_mode=None,
             reply_markup=collecting_keyboard(len(items)),
         )
         return
 
     if not lower_name.endswith((".pdf", ".docx", ".txt")):
-        await message.answer("Поддерживаю фото и файлы PDF, DOCX, TXT.")
+        await message.answer("Поддерживаю фото и файлы PDF, DOCX, TXT.", parse_mode=None)
         return
 
     buf = io.BytesIO()
@@ -409,7 +487,8 @@ async def handle_document(message: types.Message, state: FSMContext):
     extracted = extract_text_from_file(buf.getvalue(), doc.file_name)
     if not extracted.strip():
         await message.answer(
-            f"В «{doc.file_name}» не удалось достать текст (возможно, скан). Кинь страницы фото."
+            f"В «{doc.file_name}» не удалось достать текст (возможно, скан). Кинь страницы фото.",
+            parse_mode=None,
         )
         return
 
@@ -421,6 +500,7 @@ async def handle_document(message: types.Message, state: FSMContext):
 
     await message.answer(
         f"Добавил файл «{doc.file_name}» (в очереди материалов: {len(items)}). Жми «Делай».",
+        parse_mode=None,
         reply_markup=collecting_keyboard(len(items)),
     )
 
@@ -431,13 +511,13 @@ async def handle_text(message: types.Message, state: FSMContext):
     lower = raw.lower()
     current_state = await state.get_state()
 
-    # Поддержка кнопки "Делай (N)" и слова "делай"
     if lower == "делай" or lower.startswith("делай "):
         data = await state.get_data()
         items: list[dict[str, Any]] = list(data.get("items", []))
         if not items:
             await message.answer(
                 "Очередь пуста. Сначала скинь фото или файлы.",
+                parse_mode=None,
                 reply_markup=collecting_keyboard(0),
             )
             return
@@ -448,6 +528,7 @@ async def handle_text(message: types.Message, state: FSMContext):
         await state.set_state(NoteFlow.collecting)
         await message.answer(
             "Сначала скинь фото/файлы конспекта, а потом нажми «Делай».",
+            parse_mode=None,
             reply_markup=collecting_keyboard(0),
         )
         return
@@ -476,7 +557,12 @@ async def handle_text(message: types.Message, state: FSMContext):
     typing_task = asyncio.create_task(_heartbeat_typing(message.chat.id, stop_typing))
 
     try:
-        await tracker.update("Пересчитываю структуру", 55, "Сверяю с исходником и историей правок", force=True)
+        await tracker.update(
+            "Пересчитываю структуру",
+            55,
+            "Сверяю с исходником и историей правок",
+            force=True,
+        )
         history_str = "\n".join(f"- {e}" for e in edits[-8:]) or "нет"
         prompt = (
             f"ИСХОДНИК:\n{original_text}\n\n"
@@ -497,6 +583,13 @@ async def handle_text(message: types.Message, state: FSMContext):
 
         await tracker.finish()
         await send_docx_result(message, new_summary, version=version, is_final=False)
+    except Exception as e:
+        await tracker.finish()
+        await message.answer(
+            f"Правка не прошла (возможно, сервер Gemini перегружен). Нажми кнопку ещё раз.\nДетали: {e}",
+            parse_mode=None,
+            reply_markup=editing_keyboard(),
+        )
     finally:
         stop_typing.set()
         await typing_task
